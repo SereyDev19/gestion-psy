@@ -417,6 +417,7 @@ async function newConsultationModal(patient, defaults = {}) {
         throw e;
       }
       if (c.creees) { agenda.vue = 'calendrier'; agenda.mode = 'semaine'; agenda.ref = fd.get('date'); toast(`${c.creees} séances créées`); if (location.hash === '#/consultations') render(); else location.hash = '#/consultations'; return; }
+      if (defaults.apres) { defaults.apres(c); return; }
       location.hash = '#/consultation/' + c.id;
     }, 'Créer');
   let forcer = false;
@@ -1499,12 +1500,14 @@ async function viewDepotCR() {
     const cands = e.candidats || [], ids = new Set(cands.map(c => c.id));
     const choix = cands.length === 1 ? cands[0].id : '';
     const ind = e.indice.numero != null ? 'n° ' + e.indice.numero : [e.indice.prenom, e.indice.nom].filter(Boolean).join(' ');
-    return `<div class="card pcard" data-i="${i}"><h2>${esc(e.titre || 'Compte-rendu')}${e.date ? ' <span class="muted tiny">· ' + esc(fmtDate(e.date)) + '</span>' : ''}</h2>
+    const seance = e.type === 'seance';
+    return `<div class="card pcard" data-i="${i}"><h2>${esc(e.titre || (seance ? 'Notes de séance' : 'Compte-rendu'))}${e.date ? ' <span class="muted tiny">· ' + esc(fmtDate(e.date)) + (e.heure ? ' ' + esc(e.heure) : '') + '</span>' : ''} <span class="chip">${seance ? 'notes de séance' : 'compte-rendu du patient'}</span></h2>
       <p class="muted tiny" style="margin:0 0 8px">Fichier ${esc(e.fichier)}${e.source ? ' · source : ' + esc(e.source) : ''} · patient indiqué : <b>${esc(ind || 'non précisé')}</b>${cands.length > 1 ? ' · plusieurs fiches correspondent' : cands.length ? '' : ' · aucune fiche ne correspond'}</p>
       <div class="rich" style="max-height:260px;overflow:auto;border:1px solid var(--line,#ddd);border-radius:8px;padding:10px 12px;white-space:pre-wrap">${esc(e.texte)}</div>
-      <div class="field" style="margin-top:12px"><label>Ajouter au compte-rendu de</label><select data-pat>${choix ? '' : '<option value="">— Choisir le patient —</option>'}${cands.map(c => `<option value="${c.id}" ${c.id === choix ? 'selected' : ''}>${esc(c.nom)}${c.date_naissance ? ' · ' + esc(fmtDate(c.date_naissance)) : ''}${c.complement ? ' · ' + esc(c.complement) : ''} (n° ${c.id})</option>`).join('')}
+      <div class="field" style="margin-top:12px"><label>${seance ? 'Patient' : 'Ajouter au compte-rendu de'}</label><select data-pat>${choix ? '' : '<option value="">— Choisir le patient —</option>'}${cands.map(c => `<option value="${c.id}" ${c.id === choix ? 'selected' : ''}>${esc(c.nom)}${c.date_naissance ? ' · ' + esc(fmtDate(c.date_naissance)) : ''}${c.complement ? ' · ' + esc(c.complement) : ''} (n° ${c.id})</option>`).join('')}
         <optgroup label="Tous les patients">${actifs.filter(p => !ids.has(p.id)).map(p => opt(p, false)).join('')}</optgroup></select></div>
-      <div class="btnrow"><button class="btn primary" data-imp="${i}">Ajouter à la suite du compte-rendu</button><button class="btn" data-rem="${i}">Remplacer le compte-rendu</button><button class="btn danger" data-rej="${i}">Rejeter</button></div></div>`;
+      ${seance ? '<div class="field"><label>Séance</label><select data-sea disabled><option value="">— Choisir d’abord le patient —</option></select><div class="muted tiny" data-seainfo style="margin-top:4px"></div><div class="btnrow" style="margin-top:6px"><button type="button" class="btn" data-creer>+ Créer la séance…</button></div></div>' : ''}
+      <div class="btnrow"><button class="btn primary" data-imp="${i}">${seance ? 'Ajouter aux notes de la séance' : 'Ajouter à la suite du compte-rendu'}</button><button class="btn" data-rem="${i}">${seance ? 'Remplacer les notes' : 'Remplacer le compte-rendu'}</button><button class="btn danger" data-rej="${i}">Rejeter</button></div></div>`;
   };
   app.innerHTML = `<div class="head"><div><h1>Comptes-rendus à importer</h1><div class="sub">${D.actif ? `Dossier de dépôt : <code>${esc(D.dossier)}</code>` : 'Aucun dossier de dépôt configuré'}</div></div><a class="btn" href="#/parametres">Paramètres</a></div>
     ${D.erreur ? `<div class="card pcard"><p style="margin:0">⚠ ${esc(D.erreur)}</p></div>` : ''}
@@ -1512,13 +1515,38 @@ async function viewDepotCR() {
       : !D.elements.length && !D.erreur ? '<div class="empty"><div class="empty-t">Rien à importer</div>Les comptes-rendus déposés dans le dossier apparaîtront ici.</div>' : ''}
     ${D.elements.map(carte).join('')}`;
   const sel = i => app.querySelector(`[data-i="${i}"] [data-pat]`).value;
+  const selSea = i => { const s = app.querySelector(`[data-i="${i}"] [data-sea]`); return s ? s.value : ''; };
   const importer = async (i, mode) => {
     const e = D.elements[i], pid = sel(i);
     if (!pid) { toast('Choisissez le patient concerné'); return; }
-    const faire = async () => { await api('POST', '/api/depot-cr/importer', { fichier: e.fichier, patient_id: Number(pid), mode }); toast('Compte-rendu importé'); render(); };
-    if (mode === 'remplacer') modal('Remplacer le compte-rendu', '<p style="margin-top:0">Tout le compte-rendu actuel de ce patient sera remplacé. L’ancienne version restera dans l’historique.</p>', faire, 'Remplacer', true);
+    if (e.type === 'seance' && !selSea(i)) { toast('Choisissez la séance, ou créez-la d’abord'); return; }
+    const faire = async () => { await api('POST', '/api/depot-cr/importer', { fichier: e.fichier, patient_id: Number(pid), consultation_id: Number(selSea(i)) || undefined, mode }); toast(e.type === 'seance' ? 'Notes importées' : 'Compte-rendu importé'); render(); };
+    if (mode === 'remplacer') modal(e.type === 'seance' ? 'Remplacer les notes' : 'Remplacer le compte-rendu', `<p style="margin-top:0">${e.type === 'seance' ? 'Toutes les notes actuelles de cette séance' : 'Tout le compte-rendu actuel de ce patient'} seront remplacés. L’ancienne version restera dans l’historique.</p>`, faire, 'Remplacer', true);
     else await faire();
   };
+  // Notes de séance : la liste des séances suit le patient choisi ; celles du jour indiqué passent en premier
+  const lib = c => `${fmtDate(c.date)}${c.heure ? ' ' + c.heure : ''} · ${c.statut}${c.avec_notes ? ' · a déjà des notes' : ''}`;
+  async function chargerSeances(i, choisir) {
+    const carte = app.querySelector(`[data-i="${i}"]`), s = carte.querySelector('[data-sea]'), info = carte.querySelector('[data-seainfo]'), pid = sel(i), e = D.elements[i];
+    if (!pid) { s.disabled = true; s.innerHTML = '<option value="">— Choisir d’abord le patient —</option>'; info.textContent = ''; return; }
+    const r = await api('GET', `/api/depot-cr/seances?patient=${pid}&date=${encodeURIComponent(e.date || '')}`);
+    const o = c => `<option value="${c.id}">${esc(lib(c))}</option>`;
+    s.disabled = false;
+    s.innerHTML = (r.jour.length === 1 ? '' : '<option value="">— Choisir la séance —</option>') + (r.jour.length ? `<optgroup label="${e.date ? 'Séance du ' + esc(fmtDate(e.date)) : 'Séances'}">${r.jour.map(o).join('')}</optgroup>` : '')
+      + (r.autres.length ? `<optgroup label="Autres séances">${r.autres.map(o).join('')}</optgroup>` : '');
+    if (choisir) s.value = String(choisir);
+    info.textContent = r.jour.length ? '' : (e.date ? `Aucune séance le ${fmtDate(e.date)} pour ce patient : choisissez-en une autre ou créez-la.` : 'Choisissez la séance concernée ou créez-la.');
+  }
+  app.querySelectorAll('[data-sea]').forEach(s => {
+    const i = Number(s.closest('[data-i]').dataset.i), carte = s.closest('[data-i]');
+    carte.querySelector('[data-pat]').onchange = () => chargerSeances(i);
+    chargerSeances(i);
+    carte.querySelector('[data-creer]').onclick = async () => {
+      const pid = sel(i); if (!pid) { toast('Choisissez d’abord le patient'); return; }
+      const e = D.elements[i], p = patients.find(x => x.id === Number(pid));
+      newConsultationModal(p, { date: e.date || undefined, heure: e.heure || undefined, apres: async c => { toast('Séance créée'); await chargerSeances(i, c.id); } });
+    };
+  });
   app.querySelectorAll('[data-imp]').forEach(b => b.onclick = () => importer(Number(b.dataset.imp), 'ajouter').catch(() => {}));
   app.querySelectorAll('[data-rem]').forEach(b => b.onclick = () => importer(Number(b.dataset.rem), 'remplacer').catch(() => {}));
   app.querySelectorAll('[data-rej]').forEach(b => b.onclick = () => modal('Rejeter ce compte-rendu', '<p style="margin-top:0">Le fichier sera supprimé du dossier de dépôt et ne sera pas importé.</p>',

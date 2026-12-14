@@ -798,7 +798,8 @@ route('POST', '/api/patients/:id/compte-rendu/versions/:id/restaurer', ({ m }) =
 // L'application les lit à l'ouverture et PROPOSE de les importer ; rien n'entre dans un dossier patient sans validation. Après import (ou rejet),
 // le fichier est supprimé du dossier de dépôt : les données sensibles n'y restent pas.
 // Format d'un fichier : { "patient": 12 | "Marie Dupont" | { "numero": 12, "nom": "Dupont", "prenom": "Marie" },
-//                        "date": "2026-12-14" (facultatif), "titre": "…" (facultatif), "texte": "…", "source": "n8n" (facultatif) }
+//                        "date": "2026-12-14" (facultatif), "titre": "…" (facultatif), "texte": "…", "source": "n8n" (facultatif),
+//                        "type": "seance" (facultatif : notes d'une séance plutôt que compte-rendu du patient ; « date » = date de la séance, « heure » facultative) }
 const DEPOT_MAX_OCTETS = 1024 * 1024, DEPOT_MAX_FICHIERS = 200;
 const depotDossier = () => reglage('depot_cr_dossier', '');
 const fichierDepotOk = f => typeof f === 'string' && f === path.basename(f) && /\.json$/i.test(f) && !f.startsWith('.');
@@ -825,7 +826,7 @@ function depotLireFichier(nom) {
   if (typeof pat === 'number' || (typeof pat === 'string' && /^\d+$/.test(pat.trim()))) numero = Number(pat);
   else if (typeof pat === 'string') { const mots = pat.trim().split(/\s+/); nom_ = mots.slice(1).join(' ') || mots[0] || ''; prenom = mots.length > 1 ? mots[0] : ''; }
   else if (pat && typeof pat === 'object') { if (pat.numero != null && /^\d+$/.test(String(pat.numero))) numero = Number(pat.numero); nom_ = cl(pat.nom); prenom = cl(pat.prenom); }
-  return { fichier: nom, titre: cl(j.titre), date, texte, source: cl(j.source), indice: { numero, nom: nom_, prenom } };
+  return { fichier: nom, type: j.type === 'seance' ? 'seance' : 'cr', titre: cl(j.titre), date, heure: /^\d{2}:\d{2}$/.test(String(j.heure || '')) ? j.heure : '', texte, source: cl(j.source), indice: { numero, nom: nom_, prenom } };
 }
 function depotCandidats(ind) {
   const pats = all(`SELECT id, ${NOMC('patients')} AS nom, date_naissance, complement, archive_le, nom AS n, prenom AS p FROM patients`);
@@ -839,9 +840,27 @@ route('GET', '/api/depot-cr', () => {
   return { actif, dossier: depotDossier(), erreur: erreur || null,
     elements: noms.map(n => { const e = depotLireFichier(n); if (!e.erreur) e.candidats = depotCandidats(e.indice); return e; }) };
 });
+// Séances d'un patient pour rattacher des notes déposées : celles du jour indiqué d'abord, puis les plus récentes
+route('GET', '/api/depot-cr/seances', ({ url }) => {
+  const pid = Number(url.searchParams.get('patient')), d = url.searchParams.get('date') || '';
+  if (!get('SELECT 1 FROM patients WHERE id=?', pid)) throw httpErr(404, 'Patient introuvable');
+  const l = all(`SELECT id, date, heure, statut, contenu FROM consultations WHERE patient_id=? AND statut<>'annulée' ORDER BY date DESC, heure DESC LIMIT 40`, pid)
+    .map(c => ({ id: c.id, date: c.date, heure: c.heure, statut: c.statut, avec_notes: !!texteDe(c.contenu) }));
+  return { jour: l.filter(c => c.date === d), autres: l.filter(c => c.date !== d).slice(0, 15) };
+});
 route('POST', '/api/depot-cr/importer', ({ body }) => {
   if (!depotDossier() || !fichierDepotOk(body.fichier)) throw httpErr(400, 'Fichier invalide');
   const e = depotLireFichier(body.fichier); if (e.erreur) throw httpErr(400, e.erreur);
+  if (e.type === 'seance') {
+    const cs = get('SELECT * FROM consultations WHERE id=? AND patient_id=?', Number(body.consultation_id), Number(body.patient_id));
+    if (!cs) throw httpErr(404, 'Choisissez la séance concernée (ou créez-la avant d’importer)');
+    const bloc = (e.titre ? `<p><b>${e.titre.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))}</b></p>` : '') + depotHtml(e.texte);
+    const nouveau = body.mode === 'remplacer' || !texteDe(cs.contenu) ? bloc : cs.contenu + '<p></p>' + bloc;
+    garderVersion(cs, nouveau, 'depot', true);
+    run('UPDATE consultations SET contenu=? WHERE id=?', nouveau, cs.id);
+    try { fs.unlinkSync(path.join(depotDossier(), body.fichier)); } catch { /* déjà importé */ }
+    return { ok: true, patient_id: cs.patient_id, consultation_id: cs.id };
+  }
   const cur = get('SELECT id, compte_rendu, compte_rendu_maj FROM patients WHERE id=?', Number(body.patient_id));
   if (!cur) throw httpErr(404, 'Choisissez le patient concerné');
   const entete = e.titre || `Compte-rendu${e.date ? ' du ' + frDate(e.date) : ''}`;

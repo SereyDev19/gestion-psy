@@ -230,6 +230,7 @@ const routes = [
   [/^#\/modeles(?:\/(\d+))?$/, viewModeles],
   [/^#\/doublons$/, viewDoublons],
   [/^#\/parametres$/, viewParametres],
+  [/^#\/depot-cr$/, viewDepotCR],
   [/^#\/corbeille$/, viewCorbeille],
 ];
 async function render() {
@@ -838,6 +839,11 @@ async function viewParametres() {
       <form id="nomform" class="inl"><input id="nomcab" maxlength="40" value="${esc(P.nom_cabinet)}" aria-label="Nom de l’application"><button class="btn primary">Enregistrer</button>
         ${P.nom_cabinet !== P.nom_defaut ? '<button type="button" class="btn" id="nomdef">Valeur d’origine</button>' : ''}</form></div>
     ${provenancesCardHtml(PROVS)}
+    <div class="card pcard"><h2>Dépôt de comptes-rendus</h2>
+      <p class="muted tiny" style="margin-top:0">Pour qu’un outil externe (n8n…) puisse proposer des comptes-rendus sans rien ouvrir sur Internet : il dépose des fichiers dans un dossier (par exemple un dossier Google Drive synchronisé sur cet ordinateur). À l’ouverture, l’application les affiche ; <b>vous relisez, choisissez le patient et validez</b>. Le fichier est supprimé du dossier après l’import.</p>
+      <form id="depotform" class="inl"><input id="depotdos" value="${esc(P.depot_cr_dossier)}" placeholder="Chemin du dossier, ex. C:\Users\Claire\Google Drive\Depot-CR" aria-label="Dossier de dépôt"><button class="btn primary">Enregistrer</button></form>
+      ${P.depot_cr_dossier ? '<div class="btnrow" style="margin-top:10px"><a class="btn" href="#/depot-cr">Voir le dépôt</a></div>' : ''}
+      <p class="muted tiny" style="margin-bottom:0">Laisser vide pour désactiver. Ce dossier est <b>en dehors du volume chiffré</b> : ne l’utilisez que pour du transit, et privilégiez l’identification du patient par son numéro.</p></div>
     ${categoriesCardHtml(CATS)}
     <div class="card pcard"><h2>Mot de passe</h2>
       ${P.protege ? `<p style="margin-top:0">🔒 L’accès à l’application est protégé par un mot de passe.</p>
@@ -876,6 +882,10 @@ async function viewParametres() {
     e.preventDefault();
     const r = await api('PUT', '/api/parametres', { nom_cabinet: $('#nomcab').value });
     appliquerNom(r.nom_cabinet); toast('Nom enregistré'); render();
+  };
+  $('#depotform').onsubmit = async e => {
+    e.preventDefault();
+    try { await api('PUT', '/api/parametres', { depot_cr_dossier: $('#depotdos').value }); toast('Dossier de dépôt enregistré'); render(); } catch { /* erreur déjà affichée */ }
   };
   if ($('#nomdef')) $('#nomdef').onclick = async () => { const r = await api('PUT', '/api/parametres', { nom_cabinet: '' }); appliquerNom(r.nom_cabinet); toast('Nom d’origine rétabli'); render(); };
   const mdpIdentiques = fd => { if (fd.get('mdp') !== fd.get('mdp2')) { toast('Les deux mots de passe sont différents'); throw new Error('mdp'); } };
@@ -1287,7 +1297,7 @@ async function historiqueNotes(id, apresRestauration, type = 'seance') {
   root.innerHTML = `<div class="overlay"><div class="modal histo"><h2>${cr ? 'Historique du compte-rendu' : reu ? 'Historique des notes de la réunion' : 'Historique des notes'}</h2>
     <p class="muted">Les anciennes versions du texte sont conservées automatiquement (environ toutes les 10 minutes de saisie, et dès qu’une grande partie du texte disparaît). Restaurer une version ne détruit rien : le texte actuel est lui aussi mis de côté.</p>
     ${versions.length ? `<div class="hlist">${versions.map(v => `<div class="hrow" data-v="${v.id}">
-        <div class="hmeta"><b>${esc(quand(v))}</b>${v.origine === 'avant-restauration' ? ' <span class="chip">avant une restauration</span>' : v.origine === 'avant-fusion' ? ' <span class="chip">avant une fusion de fiches</span>' : ''}<span class="muted"> · ${v.taille} caractères</span>
+        <div class="hmeta"><b>${esc(quand(v))}</b>${v.origine === 'avant-restauration' ? ' <span class="chip">avant une restauration</span>' : v.origine === 'avant-fusion' ? ' <span class="chip">avant une fusion de fiches</span>' : v.origine === 'depot' ? ' <span class="chip">avant un import du dépôt</span>' : ''}<span class="muted"> · ${v.taille} caractères</span>
           <div class="muted hap">${esc(v.apercu)}${v.taille > 120 ? '…' : ''}</div></div>
         <div class="hbtn"><button type="button" class="btn small" data-cmp="${v.id}">Comparer</button></div></div>`).join('')}</div>`
       : '<p class="muted">Aucune ancienne version pour l’instant : elles apparaissent dès que le texte est modifié.</p>'}
@@ -1370,6 +1380,7 @@ async function viewAccueil() {
         ${accueilReunionsHtml(A)}
       </div>
       <div>
+        ${A.depot_cr ? `<div class="card hcard" style="margin-bottom:22px"><h2>Comptes-rendus à importer <span class="badge warn">${A.depot_cr}</span></h2><p class="muted" style="margin:0 0 10px">Déposés par un outil externe : rien n’est ajouté aux dossiers tant que vous n’avez pas validé.</p><a class="btn primary" href="#/depot-cr">Les relire et les importer</a></div>` : ''}
         ${A.a_completer.n ? `<div class="card hcard" style="margin-bottom:22px"><h2>À compléter <span class="badge warn">${A.a_completer.n}</span></h2>
           <p class="muted tiny" style="margin-top:-4px">Séances passées encore « planifiées » : marquez-les réalisées, absence ou annulées.</p>
           <div class="hrows">${A.a_completer.liste.map(c => ligne(c, true)).join('')}</div></div>` : ''}
@@ -1475,3 +1486,41 @@ document.addEventListener('keydown', e => {
 });
 $('#searchbtn').onclick = ouvrirRecherche;
 $('#kbd').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
+
+
+// ---------- Dépôt de comptes-rendus à valider ----------
+async function viewDepotCR() {
+  const [D, patients] = await Promise.all([api('GET', '/api/depot-cr'), api('GET', '/api/patients')]);
+  const actifs = patients.filter(p => !p.archive_le).sort((a, b) => nomPlein(a).localeCompare(nomPlein(b), 'fr'));
+  function nomPlein(p) { return `${p.prenom || ''} ${p.nom}`.trim(); }
+  const opt = (p, sel) => `<option value="${p.id}" ${sel ? 'selected' : ''}>${esc(nomPlein(p))}${p.date_naissance ? ' · ' + esc(fmtDate(p.date_naissance)) : ''}${p.complement ? ' · ' + esc(p.complement) : ''} (n° ${p.id})</option>`;
+  const carte = (e, i) => {
+    if (e.erreur) return `<div class="card pcard"><h2>${esc(e.fichier)}</h2><p class="muted" style="margin-top:0">⚠ ${esc(e.erreur)}</p><div class="btnrow"><button class="btn danger" data-rej="${i}">Supprimer ce fichier</button></div></div>`;
+    const cands = e.candidats || [], ids = new Set(cands.map(c => c.id));
+    const choix = cands.length === 1 ? cands[0].id : '';
+    const ind = e.indice.numero != null ? 'n° ' + e.indice.numero : [e.indice.prenom, e.indice.nom].filter(Boolean).join(' ');
+    return `<div class="card pcard" data-i="${i}"><h2>${esc(e.titre || 'Compte-rendu')}${e.date ? ' <span class="muted tiny">· ' + esc(fmtDate(e.date)) + '</span>' : ''}</h2>
+      <p class="muted tiny" style="margin:0 0 8px">Fichier ${esc(e.fichier)}${e.source ? ' · source : ' + esc(e.source) : ''} · patient indiqué : <b>${esc(ind || 'non précisé')}</b>${cands.length > 1 ? ' · plusieurs fiches correspondent' : cands.length ? '' : ' · aucune fiche ne correspond'}</p>
+      <div class="rich" style="max-height:260px;overflow:auto;border:1px solid var(--line,#ddd);border-radius:8px;padding:10px 12px;white-space:pre-wrap">${esc(e.texte)}</div>
+      <div class="field" style="margin-top:12px"><label>Ajouter au compte-rendu de</label><select data-pat>${choix ? '' : '<option value="">— Choisir le patient —</option>'}${cands.map(c => `<option value="${c.id}" ${c.id === choix ? 'selected' : ''}>${esc(c.nom)}${c.date_naissance ? ' · ' + esc(fmtDate(c.date_naissance)) : ''}${c.complement ? ' · ' + esc(c.complement) : ''} (n° ${c.id})</option>`).join('')}
+        <optgroup label="Tous les patients">${actifs.filter(p => !ids.has(p.id)).map(p => opt(p, false)).join('')}</optgroup></select></div>
+      <div class="btnrow"><button class="btn primary" data-imp="${i}">Ajouter à la suite du compte-rendu</button><button class="btn" data-rem="${i}">Remplacer le compte-rendu</button><button class="btn danger" data-rej="${i}">Rejeter</button></div></div>`;
+  };
+  app.innerHTML = `<div class="head"><div><h1>Comptes-rendus à importer</h1><div class="sub">${D.actif ? `Dossier de dépôt : <code>${esc(D.dossier)}</code>` : 'Aucun dossier de dépôt configuré'}</div></div><a class="btn" href="#/parametres">Paramètres</a></div>
+    ${D.erreur ? `<div class="card pcard"><p style="margin:0">⚠ ${esc(D.erreur)}</p></div>` : ''}
+    ${!D.actif ? '<div class="card pcard"><p style="margin:0">Indiquez un dossier de dépôt dans les Paramètres pour activer cette fonction.</p></div>'
+      : !D.elements.length && !D.erreur ? '<div class="empty"><div class="empty-t">Rien à importer</div>Les comptes-rendus déposés dans le dossier apparaîtront ici.</div>' : ''}
+    ${D.elements.map(carte).join('')}`;
+  const sel = i => app.querySelector(`[data-i="${i}"] [data-pat]`).value;
+  const importer = async (i, mode) => {
+    const e = D.elements[i], pid = sel(i);
+    if (!pid) { toast('Choisissez le patient concerné'); return; }
+    const faire = async () => { await api('POST', '/api/depot-cr/importer', { fichier: e.fichier, patient_id: Number(pid), mode }); toast('Compte-rendu importé'); render(); };
+    if (mode === 'remplacer') modal('Remplacer le compte-rendu', '<p style="margin-top:0">Tout le compte-rendu actuel de ce patient sera remplacé. L’ancienne version restera dans l’historique.</p>', faire, 'Remplacer', true);
+    else await faire();
+  };
+  app.querySelectorAll('[data-imp]').forEach(b => b.onclick = () => importer(Number(b.dataset.imp), 'ajouter').catch(() => {}));
+  app.querySelectorAll('[data-rem]').forEach(b => b.onclick = () => importer(Number(b.dataset.rem), 'remplacer').catch(() => {}));
+  app.querySelectorAll('[data-rej]').forEach(b => b.onclick = () => modal('Rejeter ce compte-rendu', '<p style="margin-top:0">Le fichier sera supprimé du dossier de dépôt et ne sera pas importé.</p>',
+    async () => { await api('POST', '/api/depot-cr/rejeter', { fichier: D.elements[Number(b.dataset.rej)].fichier }); toast('Fichier supprimé'); render(); }, 'Rejeter', true));
+}

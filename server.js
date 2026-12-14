@@ -740,6 +740,7 @@ route('GET', '/api/accueil', () => {
           AND NOT EXISTS (SELECT 1 FROM consultations c WHERE c.patient_id = p.id AND c.statut='planifiée' AND c.date >= ?)
         ORDER BY l.d LIMIT 12`, t, t),
     semaines_sans_seance: SEMAINES_SANS_SEANCE,
+    depot_cr: depotNoms().noms.length,
     suivis: get(`SELECT COUNT(*) n FROM patients WHERE statut='suivi en cours' AND archive_le IS NULL`).n,
     seances_mois: get(`SELECT COUNT(*) n FROM consultations WHERE statut='réalisée' AND substr(date,1,7)=?`, t.slice(0, 7)).n,
   };
@@ -790,6 +791,72 @@ route('POST', '/api/patients/:id/compte-rendu/versions/:id/restaurer', ({ m }) =
     db.exec('COMMIT');
   } catch (e) { db.exec('ROLLBACK'); throw e; }
   return { ok: true, compte_rendu: v.contenu, compte_rendu_maj: get('SELECT compte_rendu_maj FROM patients WHERE id=?', cur.id).compte_rendu_maj };
+});
+
+// ---------- Dépôt de comptes-rendus (n8n, etc.) ----------
+// Aucune porte ouverte sur Internet : un outil externe (n8n…) dépose des fichiers .json dans un dossier (par exemple synchronisé avec Google Drive).
+// L'application les lit à l'ouverture et PROPOSE de les importer ; rien n'entre dans un dossier patient sans validation. Après import (ou rejet),
+// le fichier est supprimé du dossier de dépôt : les données sensibles n'y restent pas.
+// Format d'un fichier : { "patient": 12 | "Marie Dupont" | { "numero": 12, "nom": "Dupont", "prenom": "Marie" },
+//                        "date": "2026-12-14" (facultatif), "titre": "…" (facultatif), "texte": "…", "source": "n8n" (facultatif) }
+const DEPOT_MAX_OCTETS = 1024 * 1024, DEPOT_MAX_FICHIERS = 200;
+const depotDossier = () => reglage('depot_cr_dossier', '');
+const fichierDepotOk = f => typeof f === 'string' && f === path.basename(f) && /\.json$/i.test(f) && !f.startsWith('.');
+function depotNoms() {
+  const dos = depotDossier(); if (!dos) return { actif: false, noms: [] };
+  try { return { actif: true, noms: fs.readdirSync(dos, { withFileTypes: true }).filter(e => e.isFile() && fichierDepotOk(e.name)).map(e => e.name).sort().slice(0, DEPOT_MAX_FICHIERS) }; }
+  catch (e) { return { actif: true, noms: [], erreur: 'Dossier de dépôt introuvable ou illisible (disque non connecté ?)' }; }
+}
+const depotHtml = t => String(t).replace(/\r\n?/g, '\n').split(/\n{2,}/).map(b => b.trim()).filter(Boolean)
+  .map(b => `<p>${b.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])).replace(/\n/g, '<br>')}</p>`).join('');
+function depotLireFichier(nom) {
+  const f = path.join(depotDossier(), nom);
+  let st; try { st = fs.statSync(f); } catch { throw httpErr(404, 'Fichier introuvable dans le dossier de dépôt'); }
+  if (st.size > DEPOT_MAX_OCTETS) return { fichier: nom, erreur: 'Fichier trop volumineux (1 Mo au maximum)' };
+  let j; try { j = JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '')); } catch { return { fichier: nom, erreur: 'Fichier illisible (JSON invalide)' }; }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return { fichier: nom, erreur: 'Format inattendu' };
+  const texte = typeof j.texte === 'string' ? j.texte.trim() : '';
+  if (!texte) return { fichier: nom, erreur: 'Aucun texte (champ « texte » vide ou absent)' };
+  if (texte.length > 200000) return { fichier: nom, erreur: 'Texte trop long' };
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(j.date || '')) ? j.date : '';
+  const cl = v => String(v ?? '').trim().slice(0, 120);
+  let pat = j.patient; if (pat === undefined) pat = j;
+  let numero = null, nom_ = '', prenom = '';
+  if (typeof pat === 'number' || (typeof pat === 'string' && /^\d+$/.test(pat.trim()))) numero = Number(pat);
+  else if (typeof pat === 'string') { const mots = pat.trim().split(/\s+/); nom_ = mots.slice(1).join(' ') || mots[0] || ''; prenom = mots.length > 1 ? mots[0] : ''; }
+  else if (pat && typeof pat === 'object') { if (pat.numero != null && /^\d+$/.test(String(pat.numero))) numero = Number(pat.numero); nom_ = cl(pat.nom); prenom = cl(pat.prenom); }
+  return { fichier: nom, titre: cl(j.titre), date, texte, source: cl(j.source), indice: { numero, nom: nom_, prenom } };
+}
+function depotCandidats(ind) {
+  const pats = all(`SELECT id, ${NOMC('patients')} AS nom, date_naissance, complement, archive_le, nom AS n, prenom AS p FROM patients`);
+  const un = p => ({ id: p.id, nom: p.nom, date_naissance: p.date_naissance, complement: p.complement, archive: !!p.archive_le });
+  if (ind.numero != null) return pats.filter(p => p.id === ind.numero).map(un);
+  const n = norm(ind.nom), pr = norm(ind.prenom); if (!n) return [];
+  return pats.filter(p => norm(p.n) === n && (!pr || norm(p.p) === pr || norm(p.p).startsWith(pr))).map(un).slice(0, 8);
+}
+route('GET', '/api/depot-cr', () => {
+  const { actif, noms, erreur } = depotNoms();
+  return { actif, dossier: depotDossier(), erreur: erreur || null,
+    elements: noms.map(n => { const e = depotLireFichier(n); if (!e.erreur) e.candidats = depotCandidats(e.indice); return e; }) };
+});
+route('POST', '/api/depot-cr/importer', ({ body }) => {
+  if (!depotDossier() || !fichierDepotOk(body.fichier)) throw httpErr(400, 'Fichier invalide');
+  const e = depotLireFichier(body.fichier); if (e.erreur) throw httpErr(400, e.erreur);
+  const cur = get('SELECT id, compte_rendu, compte_rendu_maj FROM patients WHERE id=?', Number(body.patient_id));
+  if (!cur) throw httpErr(404, 'Choisissez le patient concerné');
+  const entete = e.titre || `Compte-rendu${e.date ? ' du ' + frDate(e.date) : ''}`;
+  const bloc = `<p><b>${entete.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))}</b></p>${depotHtml(e.texte)}`;
+  const remplacer = body.mode === 'remplacer';
+  const nouveau = remplacer || !texteDe(cur.compte_rendu) ? bloc : cur.compte_rendu + '<p></p>' + bloc;
+  garderVersionCR(cur, nouveau, 'depot', true);
+  run(`UPDATE patients SET compte_rendu=?, compte_rendu_maj=datetime('now') WHERE id=?`, nouveau, cur.id);
+  try { fs.unlinkSync(path.join(depotDossier(), body.fichier)); } catch { /* retiré à la main ou verrouillé : sans gravité, déjà importé */ }
+  return { ok: true, patient_id: cur.id };
+});
+route('POST', '/api/depot-cr/rejeter', ({ body }) => {
+  if (!depotDossier() || !fichierDepotOk(body.fichier)) throw httpErr(400, 'Fichier invalide');
+  try { fs.unlinkSync(path.join(depotDossier(), body.fichier)); } catch (e) { if (e.code !== 'ENOENT') throw httpErr(500, 'Suppression impossible : ' + e.message); }
+  return { ok: true };
 });
 
 route('GET', '/api/consultations/:id', ({ m }) => {
@@ -1711,6 +1778,7 @@ route('GET', '/api/parametres', () => {
   const jours = d => (Date.now() - new Date(String(d).replace(' ', 'T') + (String(d).length <= 10 ? 'T12:00:00' : 'Z')).getTime()) / 864e5;
   const rappel = !!premier && !(repousse && repousse > aujourdhui()) && (dernier ? jours(dernier) > 30 : jours(premier) > 7);
   return { nom_cabinet: nomCabinet(), nom_defaut: NOM_DEFAUT, dernier_export: dernier || null, rappel_export: rappel, protege: protege(), delai_min: delaiMin(),
+    depot_cr_dossier: depotDossier(),
     dossier_donnees: DATA_DIR, dossier_modifiable: !!global.gestionPsyDossier, version: require('./package.json').version };
 });
 route('PUT', '/api/parametres', ({ body }) => {
@@ -1718,6 +1786,17 @@ route('PUT', '/api/parametres', ({ body }) => {
     const n = String(body.nom_cabinet).trim().replace(/\s+/g, ' ');
     if (n.length > 40) throw httpErr(400, 'Nom trop long (40 caractères au maximum)');
     if (!n || n === NOM_DEFAUT) delReglage('nom_cabinet'); else setReglage('nom_cabinet', n);
+  }
+  if (body.depot_cr_dossier !== undefined) {
+    const d = String(body.depot_cr_dossier).trim().replace(/^"(.*)"$/, '$1');
+    if (!d) delReglage('depot_cr_dossier');
+    else {
+      if (!path.isAbsolute(d)) throw httpErr(400, 'Indiquez le chemin complet du dossier (ex. C:\\Users\\Claire\\Google Drive\\Depot-CR)');
+      let st; try { st = fs.statSync(d); } catch { throw httpErr(400, 'Dossier introuvable'); }
+      if (!st.isDirectory()) throw httpErr(400, 'Ce chemin n’est pas un dossier');
+      if (path.resolve(d) === path.resolve(DATA_DIR)) throw httpErr(400, 'Choisissez un autre dossier que celui des données');
+      setReglage('depot_cr_dossier', path.resolve(d));
+    }
   }
   return { ok: true, nom_cabinet: nomCabinet() };
 });

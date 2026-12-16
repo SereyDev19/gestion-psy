@@ -274,7 +274,11 @@ const MIGRATIONS = [
      nom TEXT NOT NULL UNIQUE COLLATE NOCASE
    );
    INSERT INTO provenances (nom) VALUES ('Site web'), ('Doctolib'), ('Google'), ('Recommandation'), ('Orientation par un professionnel');`,
-  // v15, v16… : ajouter ici, par exemple :
+  // v15 : date d'encaissement et référence (n° de facture) des séances, pour le livre des recettes (les séances déjà payées gardent la date de la séance)
+  `ALTER TABLE consultations ADD COLUMN paye_le TEXT DEFAULT '';
+   ALTER TABLE consultations ADD COLUMN reference TEXT DEFAULT '';
+   UPDATE consultations SET paye_le = date WHERE paye = 1;`,
+  // v16, v17… : ajouter ici, par exemple :
   // `ALTER TABLE consultations ADD COLUMN lieu TEXT DEFAULT ''`,
 ];
 if (process.env.EXTRA_MIGRATION) MIGRATIONS.push(process.env.EXTRA_MIGRATION); // réservé aux tests
@@ -384,7 +388,7 @@ function tarifSuggere(patientId) {
          || get('SELECT tarif FROM consultations ORDER BY id DESC LIMIT 1');
   return r ? r.tarif : 60;
 }
-const CONSULT_F = ['patient_id', 'date', 'heure', 'duree', 'mode', 'statut', 'tarif', 'paye', 'mode_paiement', 'presents', 'facture_a', 'contenu'];
+const CONSULT_F = ['patient_id', 'date', 'heure', 'duree', 'mode', 'statut', 'tarif', 'paye', 'mode_paiement', 'paye_le', 'reference', 'presents', 'facture_a', 'contenu'];
 const MODES_PAIEMENT = ['chèque', 'espèces', 'virement', 'CB'];
 
 // « presents » : liste de repères. 'patient', 'autre', (anciens : 'parent', 'responsable légal') ou 'p:<id>' = une personne liée, retrouvée par son identifiant
@@ -419,6 +423,9 @@ function validateConsult(b) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(b.date || '')) return 'Date invalide (AAAA-MM-JJ)';
   if (b.mode_paiement && !MODES_PAIEMENT.includes(b.mode_paiement)) return 'Mode de paiement invalide';
   if (!b.paye) b.mode_paiement = '';          // pas de mode de paiement tant que la séance n'est pas payée
+  // Date d'encaissement : le jour où l'argent est reçu (celle d'aujourd'hui par défaut quand on coche « Payée »)
+  if (b.paye) { if (!/^\d{4}-\d{2}-\d{2}$/.test(b.paye_le || '')) b.paye_le = aujourdhui(); } else b.paye_le = '';
+  b.reference = String(b.reference ?? '').trim().slice(0, 60);
   return null;
 }
 
@@ -1543,6 +1550,83 @@ route('GET', '/api/export/consultations.csv', ({ url }) => {
   return fichier(X.csv(garder([o.anonyme ? 'Patient n°' : 'Patient', ...COL_SEANCE.map(c => c[1])], g), lignes), 'text/csv; charset=utf-8', `Seances-${aujourdhui()}.csv`);
 });
 
+// ---------- Bilan micro-entreprise (livre des recettes) ----------
+// Mentions obligatoires d'une écriture : date d'encaissement (jour où l'argent est reçu), référence (n° de facture / pièce), identité du client,
+// nature de l'opération, montant encaissé et mode de règlement. Seules les séances marquées « Payées » comptent ; ordre chronologique.
+const MOIS_FR = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+const euros = n => Number(n || 0).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).replace(/[\u202f\u00a0]/g, ' ') + ' €';
+const arr2 = n => Math.round(Number(n) * 100) / 100;
+function bilanOptions(url) {
+  const q = url.searchParams, date = v => /^\d{4}-\d{2}-\d{2}$/.test(v || '') ? v : null;
+  return { du: date(q.get('du')), au: date(q.get('au')), base: q.get('base') === 'seance' ? 'seance' : 'paiement', anonyme: q.get('anonyme') === '1', format: q.get('format') || 'json' };
+}
+function bilanDonnees(o) {
+  const dateRef = o.base === 'seance' ? 'c.date' : `COALESCE(NULLIF(c.paye_le,''), c.date)`;
+  const cond = [], par = [];
+  if (o.du) { cond.push(`${dateRef} >= ?`); par.push(o.du); }
+  if (o.au) { cond.push(`${dateRef} <= ?`); par.push(o.au); }
+  const lignes = all(`SELECT c.id, c.date, c.paye_le, c.tarif, c.mode_paiement, c.facture_a, c.reference, c.patient_id, ${NOMC('p')} AS patient_nom, ${dateRef} AS date_ref
+      FROM consultations c JOIN patients p ON p.id = c.patient_id WHERE c.paye = 1 AND c.tarif > 0 ${cond.map(x => 'AND ' + x).join(' ')} ORDER BY date_ref, c.heure, c.id`, ...par)
+    .map(c => ({
+      id: c.id, date: c.date_ref, date_seance: c.date, date_encaissement: c.paye_le || c.date,
+      reference: c.reference || `Séance n° ${c.id}`, client: o.anonyme ? `Patient n° ${c.patient_id}` : (c.facture_a || c.patient_nom),
+      patient: o.anonyme ? `n° ${c.patient_id}` : c.patient_nom, nature: 'Prestation de service', montant: arr2(c.tarif), mode: c.mode_paiement || 'Non précisé',
+    }));
+  const grouper = (cle, lib) => { const m = new Map(); for (const l of lignes) { const k = cle(l.date), g = m.get(k) || { cle: k, libelle: lib(k), nb: 0, total: 0 }; g.nb++; g.total = arr2(g.total + l.montant); m.set(k, g); } return [...m.values()].sort((a, b) => a.cle.localeCompare(b.cle)); };
+  const total = arr2(lignes.reduce((t, l) => t + l.montant, 0));
+  const modes = (() => { const m = new Map(); for (const l of lignes) { const g = m.get(l.mode) || { libelle: l.mode, nb: 0, total: 0 }; g.nb++; g.total = arr2(g.total + l.montant); m.set(l.mode, g); } return [...m.values()].sort((a, b) => b.total - a.total); })();
+  const aEnc = get(`SELECT COUNT(*) AS nb, COALESCE(SUM(c.tarif),0) AS total FROM consultations c WHERE c.statut='réalisée' AND c.paye=0 AND c.tarif>0 ${o.du ? 'AND c.date >= ?' : ''} ${o.au ? 'AND c.date <= ?' : ''}`, ...par);
+  return {
+    options: { du: o.du, au: o.au, base: o.base, anonyme: o.anonyme }, lignes,
+    totaux: { total, nb: lignes.length, moyenne: lignes.length ? arr2(total / lignes.length) : 0, sans_mode: lignes.filter(l => l.mode === 'Non précisé').length },
+    par_mode: modes,
+    par_mois: grouper(d => d.slice(0, 7), k => `${MOIS_FR[Number(k.slice(5)) - 1]} ${k.slice(0, 4)}`),
+    par_trimestre: grouper(d => `${d.slice(0, 4)}-T${Math.ceil(Number(d.slice(5, 7)) / 3)}`, k => `${k.slice(6) === '1' ? '1er' : k.slice(6) + 'e'} trimestre ${k.slice(0, 4)}`),
+    par_annee: grouper(d => d.slice(0, 4), k => k),
+    a_encaisser: { nb: aEnc.nb, total: arr2(aEnc.total) },
+  };
+}
+route('GET', '/api/bilan', ({ url }) => bilanDonnees(bilanOptions(url)));
+route('GET', '/api/bilan/annees', () => {
+  const a = all(`SELECT DISTINCT substr(COALESCE(NULLIF(paye_le,''), date),1,4) AS an FROM consultations WHERE paye=1 AND tarif>0 ORDER BY an DESC`).map(r => r.an);
+  const cette = aujourdhui().slice(0, 4);
+  return { annees: [...new Set([cette, ...a])].sort().reverse() };
+});
+route('GET', '/api/export/bilan', ({ url }) => {
+  const o = bilanOptions(url), B = bilanDonnees(o);
+  if (!['pdf', 'xlsx', 'csv'].includes(o.format)) throw httpErr(400, 'Format inconnu (pdf, xlsx ou csv)');
+  const per = o.du || o.au ? periodeTxt(o) : 'toutes les années';
+  const nomF = `Bilan-recettes-${o.du || 'debut'}_${o.au || 'fin'}`;
+  const baseTxt = o.base === 'seance' ? 'Classement par date de séance' : 'Classement par date d’encaissement';
+  const colD = o.base === 'seance' ? 'Date de la séance' : 'Date d’encaissement';
+  const ent = [colD, 'Référence', 'Client', 'Nature de l’opération', 'Montant encaissé (€)', 'Mode de règlement'];
+  const lig = B.lignes.map(l => [l.date, l.reference, l.client, l.nature, l.montant, l.mode]);
+  if (o.format === 'csv') return fichier(X.csv(ent, lig.map(r => [frDate(r[0]), ...r.slice(1)])), 'text/csv; charset=utf-8', nomF + '.csv');
+  if (o.format === 'xlsx') {
+    return fichier(X.xlsx([
+      { nom: 'Livre des recettes', colonnes: [{ titre: colD, type: 'date', largeur: 20 }, { titre: 'Référence', largeur: 18 }, { titre: 'Client', largeur: 30 }, { titre: 'Nature de l’opération', largeur: 22 }, { titre: 'Montant encaissé', type: 'euro', largeur: 18 }, { titre: 'Mode de règlement', largeur: 18 }, { titre: 'Date de la séance', type: 'date', largeur: 18 }],
+        lignes: B.lignes.map(l => [l.date, l.reference, l.client, l.nature, l.montant, l.mode, l.date_seance]), total: { libelle: 'Total', col: 4 } },
+      { nom: 'Par mois', colonnes: [{ titre: 'Mois', largeur: 22 }, { titre: 'Séances', type: 'nombre', largeur: 10 }, { titre: 'Total encaissé', type: 'euro', largeur: 18 }], lignes: B.par_mois.map(g => [g.libelle, g.nb, g.total]), total: { libelle: 'Total', col: 2, nb: 1 } },
+      { nom: 'Par trimestre', colonnes: [{ titre: 'Trimestre', largeur: 22 }, { titre: 'Séances', type: 'nombre', largeur: 10 }, { titre: 'Total encaissé', type: 'euro', largeur: 18 }], lignes: B.par_trimestre.map(g => [g.libelle, g.nb, g.total]), total: { libelle: 'Total', col: 2, nb: 1 } },
+      { nom: 'Par mode de règlement', colonnes: [{ titre: 'Mode de règlement', largeur: 22 }, { titre: 'Séances', type: 'nombre', largeur: 10 }, { titre: 'Total encaissé', type: 'euro', largeur: 18 }], lignes: B.par_mode.map(g => [g.libelle, g.nb, g.total]), total: { libelle: 'Total', col: 2, nb: 1 } },
+    ]), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', nomF + '.xlsx');
+  }
+  const tab = (entetes, lignes, droite, total) => ({ k: 'table', entetes, lignes, droite, total });
+  const blocs = [{ k: 'h1', t: 'Bilan micro-entreprise · livre des recettes' },
+    { k: 'meta', t: `${nomCabinet()} · ${per} · ${baseTxt} · édité le ${frDate(aujourdhui())}` },
+    { k: 'h2', t: 'Récapitulatif' },
+    { k: 'kv', rows: [['Total encaissé', euros(B.totaux.total)], ['Nombre de séances payées', String(B.totaux.nb)], ['Moyenne par séance', euros(B.totaux.moyenne)],
+      ...(B.a_encaisser.nb ? [['Séances réalisées restant à encaisser', `${B.a_encaisser.nb} (${euros(B.a_encaisser.total)})`]] : []),
+      ...(B.totaux.sans_mode ? [['Paiements sans mode de règlement', String(B.totaux.sans_mode)]] : [])] }];
+  if (B.par_mode.length) blocs.push({ k: 'h2', t: 'Par mode de règlement' }, tab(['Mode', 'Séances', 'Total'], B.par_mode.map(g => [g.libelle, g.nb, euros(g.total)]), [1, 2], ['Total', B.totaux.nb, euros(B.totaux.total)]));
+  if (B.par_trimestre.length > 1 || B.par_mois.length > 1) blocs.push({ k: 'h2', t: 'Par trimestre' }, tab(['Trimestre', 'Séances', 'Total'], B.par_trimestre.map(g => [g.libelle, g.nb, euros(g.total)]), [1, 2], ['Total', B.totaux.nb, euros(B.totaux.total)]));
+  if (B.par_mois.length > 1) blocs.push({ k: 'h2', t: 'Par mois' }, tab(['Mois', 'Séances', 'Total'], B.par_mois.map(g => [g.libelle, g.nb, euros(g.total)]), [1, 2], ['Total', B.totaux.nb, euros(B.totaux.total)]));
+  blocs.push({ k: 'h2', t: 'Détail des encaissements' }, B.lignes.length
+    ? tab([colD, 'Référence', 'Client', 'Nature', 'Montant', 'Règlement'], B.lignes.map(l => [frDate(l.date), l.reference, l.client, l.nature, euros(l.montant), l.mode]), [4], ['Total', '', '', '', euros(B.totaux.total), ''])
+    : { k: 'p', t: 'Aucun encaissement sur cette période.' });
+  return fichier(Buffer.from(X.pageHtml('Bilan micro-entreprise', blocs)), 'text/html; charset=utf-8', nomF + '.html', true);
+});
+
 // ---------- Corbeille ----------
 const purgerCorbeille = () => run(`DELETE FROM corbeille WHERE expire_le <= datetime('now')`);
 
@@ -1858,7 +1942,7 @@ const DOC_COLS = {
   'patients.complement': 'précision pour distinguer des homonymes', 'patients.contact': 'autres coordonnées (texte libre)', 'patients.notes': 'notes pratiques', 'patients.provenance': 'comment le patient est arrivé au cabinet (nom d’une source de la table provenances)', 'patients.compte_rendu': 'compte-rendu du patient (texte riche en HTML), mis à jour au fil du suivi', 'patients.compte_rendu_maj': 'date et heure (UTC) de la dernière mise à jour du compte-rendu',
   'consultations.patient_id': 'renvoie à patients.id', 'consultations.date': 'AAAA-MM-JJ', 'consultations.heure': 'HH:MM', 'consultations.duree': 'minutes',
   'consultations.mode': 'cabinet, visio, téléphone ou domicile', 'consultations.statut': 'planifiée, réalisée, absence ou annulée', 'consultations.tarif': 'euros',
-  'consultations.paye': '0 = non, 1 = oui', 'consultations.mode_paiement': 'chèque, espèces, virement ou CB', 'consultations.facture_a': 'nom de la personne facturée',
+  'consultations.paye': '0 = non, 1 = oui', 'consultations.paye_le': 'date d’encaissement (AAAA-MM-JJ)', 'consultations.reference': 'n° de facture ou pièce justificative', 'consultations.mode_paiement': 'chèque, espèces, virement ou CB', 'consultations.facture_a': 'nom de la personne facturée',
   'consultations.presents': 'JSON : "patient", "autre" ou "p:<id>" (une personne liée, id de patients)', 'consultations.contenu': 'notes de séance, en HTML',
 };
 function docSchema() {
@@ -2015,6 +2099,7 @@ if (process.env.DEMO && get('SELECT COUNT(*) n FROM patients').n === 0) {
   run(`INSERT INTO ressources (patient_id, titre, url) VALUES (?,?,?)`, a, 'Échelle d’anxiété (exemple)', 'https://www.example.org/echelle-anxiete');
   const e = run('INSERT INTO patients (nom,type,statut,archive_le) VALUES (?,?,?,?)', 'Patient E', 'adulte', 'terminé', '2026-09-30').lastInsertRowid;
   add(e, '2026-06-10', '11:00', 'réalisée', 1, [], '', '');
+  run(`UPDATE consultations SET paye_le=date WHERE paye=1`);
   run(`UPDATE consultations SET mode_paiement='chèque' WHERE paye=1 AND id%3=0`);
   run(`UPDATE consultations SET mode_paiement='CB' WHERE paye=1 AND id%3=1`);
   run(`UPDATE consultations SET mode_paiement='espèces' WHERE paye=1 AND id%3=2`);

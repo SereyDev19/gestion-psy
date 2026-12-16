@@ -229,6 +229,7 @@ const routes = [
   [/^#\/reunion\/(\d+)$/, viewReunion],
   [/^#\/modeles(?:\/(\d+))?$/, viewModeles],
   [/^#\/doublons$/, viewDoublons],
+  [/^#\/bilan$/, viewBilan],
   [/^#\/parametres$/, viewParametres],
   [/^#\/depot-cr$/, viewDepotCR],
   [/^#\/corbeille$/, viewCorbeille],
@@ -1212,6 +1213,8 @@ async function viewConsultation(m) {
       <div class="field"><label>Facturé à</label><select data-k="facture_a">${payeurs.map(x => `<option value="${esc(x)}" ${x === c.facture_a ? 'selected' : ''}>${x ? esc(x) : '—'}</option>`).join('')}</select></div>
       <div class="field"><label>Règlement</label><label class="check"><input type="checkbox" data-k="paye" ${c.paye ? 'checked' : ''}> Payée</label></div>
       <div class="field"><label>Mode de paiement</label><select data-k="mode_paiement" ${c.paye ? '' : 'disabled'}><option value="">—</option>${MODES_PAIEMENT.map(x => `<option ${x === c.mode_paiement ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
+      <div class="field"><label>Payée le</label><input type="date" data-k="paye_le" value="${esc(c.paye_le || '')}" ${c.paye ? '' : 'disabled'}></div>
+      <div class="field"><label>N° de facture <span class="muted tiny">(facultatif)</span></label><input data-k="reference" maxlength="60" value="${esc(c.reference || '')}" placeholder="ex. 2026-014"></div>
     </div>
     <div class="field" style="margin:8px 0 0"><label>Personnes présentes</label>
       <div class="pills" id="pres">${chipsPresents(p, c.presents)}<button type="button" class="chip addchip" id="linkp">+ Lier une personne</button></div></div></div>
@@ -1239,7 +1242,8 @@ async function viewConsultation(m) {
   document.querySelectorAll('[data-k]').forEach(el => el.addEventListener('input', queue));
   // Le mode de paiement n'a de sens que si la séance est payée
   const payeEl = $('[data-k=paye]'), modeEl = $('[data-k=mode_paiement]');
-  payeEl.addEventListener('change', () => { modeEl.disabled = !payeEl.checked; if (!payeEl.checked) modeEl.value = ''; queue(); });
+  const leEl = $('[data-k=paye_le]');       // date d'encaissement : aujourd'hui par défaut quand on coche « Payée »
+  payeEl.addEventListener('change', () => { modeEl.disabled = leEl.disabled = !payeEl.checked; if (!payeEl.checked) { modeEl.value = ''; leEl.value = ''; } else if (!leEl.value) leEl.value = today(); queue(); });
   document.querySelectorAll('#pres .chip[data-p]').forEach(ch => ch.onclick = () => {
     const k = ch.dataset.p;
     state.presents = state.presents.includes(k) ? state.presents.filter(x => x !== k) : [...state.presents, k];
@@ -1551,4 +1555,64 @@ async function viewDepotCR() {
   app.querySelectorAll('[data-rem]').forEach(b => b.onclick = () => importer(Number(b.dataset.rem), 'remplacer').catch(() => {}));
   app.querySelectorAll('[data-rej]').forEach(b => b.onclick = () => modal('Rejeter ce compte-rendu', '<p style="margin-top:0">Le fichier sera supprimé du dossier de dépôt et ne sera pas importé.</p>',
     async () => { await api('POST', '/api/depot-cr/rejeter', { fichier: D.elements[Number(b.dataset.rej)].fichier }); toast('Fichier supprimé'); render(); }, 'Rejeter', true));
+}
+
+
+// ---------- Bilan micro-entreprise (livre des recettes) ----------
+const euro2 = n => (Number(n) || 0).toLocaleString('fr-FR', { style: 'currency', currency: 'EUR' });
+const bilanEtat = { annee: null, periode: 'annee', base: 'paiement', anonyme: false, du: '', au: '' };
+function bilanBornes(e) {
+  const y = e.annee, p = e.periode, d2 = n => String(n).padStart(2, '0');
+  if (p === 'tout') return {};
+  if (p === 'perso') return { du: e.du || undefined, au: e.au || undefined };
+  if (p === 'annee') return { du: `${y}-01-01`, au: `${y}-12-31` };
+  if (p[0] === 't') { const t = Number(p.slice(1)), m1 = (t - 1) * 3 + 1, m2 = m1 + 2; return { du: `${y}-${d2(m1)}-01`, au: `${y}-${d2(m2)}-${d2(new Date(Number(y), m2, 0).getDate())}` }; }
+  const m = Number(p.slice(1)); return { du: `${y}-${d2(m)}-01`, au: `${y}-${d2(m)}-${d2(new Date(Number(y), m, 0).getDate())}` };
+}
+function bilanQuery(e, format) {
+  const q = new URLSearchParams(), b = bilanBornes(e);
+  if (b.du) q.set('du', b.du); if (b.au) q.set('au', b.au);
+  q.set('base', e.base); if (e.anonyme) q.set('anonyme', '1'); if (format) q.set('format', format);
+  return q.toString();
+}
+async function viewBilan() {
+  const { annees } = await api('GET', '/api/bilan/annees');
+  const E = bilanEtat; if (!E.annee || !annees.includes(E.annee)) E.annee = annees[0];
+  const B = await api('GET', '/api/bilan?' + bilanQuery(E));
+  const MOIS = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+  const tbl = (ent, lignes, tot, droite = []) => `<div class="tblwrap"><table class="bil"><thead><tr>${ent.map((h, i) => `<th class="${droite.includes(i) ? 'd' : ''}">${esc(h)}</th>`).join('')}</tr></thead><tbody>${lignes.map(l => `<tr>${l.map((v, i) => `<td class="${droite.includes(i) ? 'd' : ''}">${esc(v)}</td>`).join('')}</tr>`).join('')}${tot ? `<tr class="tot">${tot.map((v, i) => `<td class="${droite.includes(i) ? 'd' : ''}">${esc(v)}</td>`).join('')}</tr>` : ''}</tbody></table></div>`;
+  const colD = E.base === 'seance' ? 'Date de la séance' : 'Date d’encaissement';
+  app.innerHTML = `<div class="head"><div><h1>Bilan micro-entreprise</h1><div class="sub">Livre des recettes : séances payées, par date d’encaissement</div></div>
+      <div class="headbtns"><button class="btn" id="bx-csv">CSV</button><button class="btn" id="bx-xlsx">Excel (.xlsx)</button><button class="btn primary" id="bx-pdf">PDF</button></div></div>
+    <div class="card pcard bfiltres"><div class="fields">
+      <div class="field"><label>Année</label><select id="b-an">${annees.map(y => `<option ${y === E.annee ? 'selected' : ''}>${y}</option>`).join('')}</select></div>
+      <div class="field"><label>Période</label><select id="b-per">
+        <option value="annee">Toute l’année</option>
+        <optgroup label="Trimestre">${[1, 2, 3, 4].map(t => `<option value="t${t}">${t === 1 ? '1er' : t + 'e'} trimestre</option>`).join('')}</optgroup>
+        <optgroup label="Mois">${MOIS.map((m, i) => `<option value="m${i + 1}">${m}</option>`).join('')}</optgroup>
+        <option value="perso">Dates précises…</option><option value="tout">Toutes les années</option></select></div>
+      <div class="field"><label>Classer par</label><select id="b-base"><option value="paiement">Date d’encaissement</option><option value="seance">Date de la séance</option></select></div></div>
+      <div class="fields" id="b-perso" ${E.periode === 'perso' ? '' : 'hidden'}><div class="field"><label>Du</label><input type="date" id="b-du" value="${esc(E.du)}"></div><div class="field"><label>Au</label><input type="date" id="b-au" value="${esc(E.au)}"></div></div>
+      <label class="check"><input type="checkbox" id="b-anon" ${E.anonyme ? 'checked' : ''}> Masquer les noms (clients remplacés par le numéro de patient)</label></div>
+    <div class="bkpis"><div class="card pcard"><div class="muted tiny">Total encaissé</div><div class="bbig">${euro2(B.totaux.total)}</div></div>
+      <div class="card pcard"><div class="muted tiny">Séances payées</div><div class="bbig">${B.totaux.nb}</div></div>
+      <div class="card pcard"><div class="muted tiny">Moyenne par séance</div><div class="bbig">${euro2(B.totaux.moyenne)}</div></div>
+      <div class="card pcard"><div class="muted tiny">Réalisées, à encaisser</div><div class="bbig">${euro2(B.a_encaisser.total)}</div><div class="muted tiny">${B.a_encaisser.nb} séance${B.a_encaisser.nb > 1 ? 's' : ''}</div></div></div>
+    ${B.totaux.sans_mode ? `<div class="dbl" style="margin-bottom:14px">⚠ ${B.totaux.sans_mode} paiement${B.totaux.sans_mode > 1 ? 's' : ''} sans mode de règlement (chèque, espèces, virement ou CB) : à compléter sur la séance pour un livre en règle.</div>` : ''}
+    ${B.par_mode.length ? `<div class="grid2" style="margin-bottom:18px"><div class="card pcard"><h2>Par mode de règlement</h2>${tbl(['Mode', 'Séances', 'Total'], B.par_mode.map(g => [g.libelle, g.nb, euro2(g.total)]), ['Total', B.totaux.nb, euro2(B.totaux.total)], [1, 2])}</div>
+      <div class="card pcard"><h2>Par trimestre</h2>${tbl(['Trimestre', 'Séances', 'Total'], B.par_trimestre.map(g => [g.libelle, g.nb, euro2(g.total)]), ['Total', B.totaux.nb, euro2(B.totaux.total)], [1, 2])}</div></div>` : ''}
+    ${B.par_mois.length > 1 ? `<div class="card pcard" style="margin-bottom:18px"><h2>Par mois</h2>${tbl(['Mois', 'Séances', 'Total'], B.par_mois.map(g => [g.libelle, g.nb, euro2(g.total)]), ['Total', B.totaux.nb, euro2(B.totaux.total)], [1, 2])}</div>` : ''}
+    <div class="card pcard"><h2>Détail des encaissements</h2>${B.lignes.length ? tbl([colD, 'Référence', 'Client', 'Nature', 'Montant', 'Règlement'], B.lignes.map(l => [fmtDate(l.date), l.reference, l.client, l.nature, euro2(l.montant), l.mode]), ['Total', '', '', '', euro2(B.totaux.total), ''], [4])
+      : '<div class="muted">Aucun encaissement sur cette période.</div>'}
+      <p class="muted tiny" style="margin:12px 0 0">Seules les séances cochées « Payée » sont comptées, à leur date d’encaissement (champ « Payée le » de la séance). Pour une facture, renseignez son numéro sur la séance ; sinon la référence est « Séance n° … ».</p></div>`;
+  $('#b-per').value = E.periode; $('#b-base').value = E.base;
+  const maj = () => render();
+  $('#b-an').onchange = e => { E.annee = e.target.value; maj(); };
+  $('#b-per').onchange = e => { E.periode = e.target.value; maj(); };
+  $('#b-base').onchange = e => { E.base = e.target.value; maj(); };
+  $('#b-anon').onchange = e => { E.anonyme = e.target.checked; maj(); };
+  $('#b-du').onchange = e => { E.du = e.target.value; maj(); }; $('#b-au').onchange = e => { E.au = e.target.value; maj(); };
+  $('#bx-pdf').onclick = () => window.open('/api/export/bilan?' + bilanQuery(E, 'pdf'), '_blank');     // page prête à imprimer : « Enregistrer au format PDF »
+  $('#bx-xlsx').onclick = () => { location.href = '/api/export/bilan?' + bilanQuery(E, 'xlsx'); };
+  $('#bx-csv').onclick = () => { location.href = '/api/export/bilan?' + bilanQuery(E, 'csv'); };
 }

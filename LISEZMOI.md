@@ -80,6 +80,14 @@
 - Enregistrement automatique des notes.
 - Sauvegarde en un clic (bouton en bas à gauche) : fichier `.db` à conserver sur un support chiffré.
 
+### Bilan micro-entreprise (livre des recettes)
+Menu **Bilan**. Liste chronologique des séances **payées**, à leur **date d'encaissement** : date, référence (n° de facture ou « Séance n° … »), client (la personne facturée ou le patient), nature (prestation de service), montant et mode de règlement (virement, CB, chèque, espèces).
+- Sur chaque séance : cases « Payée », « Payée le » (aujourd'hui par défaut) et « N° de facture » (facultatif).
+- Filtres : année, trimestre, mois, dates précises, ou toutes les années. On peut aussi classer par date de séance.
+- Totaux par mode de règlement, par trimestre et par mois ; montant des séances réalisées mais pas encore encaissées.
+- Export **PDF** (page prête à imprimer : « Enregistrer au format PDF »), **Excel (.xlsx)** (détail + onglets par mois, trimestre, mode) et **CSV**. Option « Masquer les noms » pour partager sans identité.
+- Les séances payées avant la v0.30.0 reçoivent leur date de séance comme date d'encaissement ; à corriger au besoin.
+
 ## Paramètres, mot de passe et export complet (menu Réglages > Paramètres)
 - **Nom de l'application** : le nom affiché à côté du logo (et dans le titre de la fenêtre) se change dans Paramètres ; « Valeur d'origine » rétablit « Gestion Psy ».
 - **Mot de passe (facultatif, un seul utilisateur)** : à l'activation, une **clé de secours** est affichée une seule fois (à noter hors de l'ordinateur) ; elle permet de définir un nouveau mot de passe si on l'oublie. Sans la clé, il n'y a aucun moyen de récupérer le mot de passe.

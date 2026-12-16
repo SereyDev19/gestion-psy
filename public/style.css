@@ -417,3 +417,9 @@ a.tile:hover { border-color: var(--line2); }
 @media (max-width: 760px) { .pros .row, .reunions .row { grid-template-columns: 1fr; gap: 4px; } .catrow { grid-template-columns: 1fr auto; } .catrow > .muted { display: none; } }
 .mp-chips[hidden], .mp-dd[hidden] { display: none; }
 #provnew[hidden] { display: none; }
+
+/* Bilan micro-entreprise */
+.bfiltres { margin-bottom: 18px; } .bkpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-bottom: 18px; } .bbig { font-size: 24px; font-weight: 700; margin-top: 4px; }
+.tblwrap { overflow-x: auto; } table.bil { width: 100%; border-collapse: collapse; font-size: 14px; } table.bil th { text-align: left; font-weight: 600; color: #666; padding: 6px 10px; border-bottom: 2px solid #e4d2d2; white-space: nowrap; }
+table.bil td { padding: 6px 10px; border-bottom: 1px solid #efe6e6; } table.bil .d { text-align: right; white-space: nowrap; } table.bil tr.tot td { font-weight: 700; border-top: 2px solid #e4d2d2; border-bottom: 0; }
+#b-perso[hidden] { display: none; }

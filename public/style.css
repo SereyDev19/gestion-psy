@@ -88,8 +88,8 @@ input:focus, select:focus, textarea:focus, .editor:focus { outline: 2px solid va
 .x { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 18px; line-height: 1; padding: 2px 6px; border-radius: 6px; }
 .x:hover { color: var(--danger); background: #f3e5e2; }
 
-.editor-wrap { border: 1px solid var(--line); border-radius: 11px; background: var(--surface); overflow: hidden; }
-.etb { display: flex; gap: 4px; padding: 7px 8px; border-bottom: 1px solid var(--line); background: var(--hover); flex-wrap: wrap; }
+.editor-wrap { border: 1px solid var(--line); border-radius: 11px; background: var(--surface); overflow: clip; }
+.etb { display: flex; gap: 4px; padding: 7px 8px; border-bottom: 1px solid var(--line); background: linear-gradient(var(--hover), var(--hover)), var(--surface); flex-wrap: wrap; position: sticky; top: 0; z-index: 5; box-shadow: 0 2px 6px rgba(0,0,0,.06); }
 .etb button { border: 0; background: transparent; padding: 5px 10px; border-radius: 7px; cursor: pointer; font: inherit; font-size: 14px; }
 .etb button:hover { background: var(--soft); }
 .editor { min-height: 360px; padding: 18px 22px; line-height: 1.65; font-size: 15.5px; border: 0; }
@@ -289,7 +289,7 @@ a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 
 /* v0.21 : fenêtre patient plus large, éditeur (couleur), bandeau identité de la séance */
 .modal.wide { max-width: 680px; }
-.etb { position: relative; }
+.etb { position: sticky; }
 .colwrap { position: relative; display: inline-block; }
 #colbtn { font-weight: 700; display: inline-flex; flex-direction: column; align-items: center; line-height: 1.1; }
 .colbar { display: block; width: 16px; height: 3px; border-radius: 2px; margin-top: 1px; background: #9e6bc0; }
